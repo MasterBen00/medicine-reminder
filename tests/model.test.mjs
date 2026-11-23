@@ -1,0 +1,52 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { calendarText, checkKey, dayKey, parseSchedule, slotsFor } from '../src/model.ts'
+
+const item = {
+  id: 'fixture',
+  name: 'পরীক্ষা, ওষুধ',
+  instructions: 'নোট; \\ একটি লাইন\nদ্বিতীয় লাইন',
+  times: ['08:00', '20:00'],
+  start: '2026-11-23',
+  end: '2026-11-25',
+  refill: '2026-11-26',
+}
+
+test('shows only doses scheduled that day and isolates each time', () => {
+  assert.deepEqual(slotsFor([item], '2026-11-22'), [])
+  assert.deepEqual(slotsFor([item], '2026-11-26'), [])
+  assert.deepEqual(slotsFor([item], '2026-11-25').map(slot => checkKey(slot, '2026-11-25')), [
+    '2026-11-25/fixture/08:00', '2026-11-25/fixture/20:00',
+  ])
+})
+
+test('uses local civil dates', () => {
+  assert.equal(dayKey(new Date(2026, 10, 23, 0, 15)), '2026-11-23')
+})
+
+test('rejects impossible dates, injected IDs, and invalid or duplicate times', () => {
+  for (const changes of [
+    { start: '2026-02-30' }, { id: 'a\nb' }, { times: ['24:00'] }, { times: ['08:00', '08:00'] },
+    { end: '2026-11-22' },
+  ]) {
+    assert.throws(() => parseSchedule(JSON.stringify({ version: 1, medicines: [{ ...item, ...changes }] })))
+  }
+})
+
+test('calendar starts at the next occurrence, ends on the user-entered date, and minimizes exported details', () => {
+  const calendar = calendarText([item], new Date(2026, 10, 23, 9, 0), false)
+  assert.match(calendar, /DTSTART:20261124T080000\r\nRRULE:FREQ=DAILY;COUNT=2/)
+  assert.match(calendar, /DTSTART:20261123T200000\r\nRRULE:FREQ=DAILY;COUNT=3/)
+  assert.match(calendar, /BEGIN:VALARM\r\nTRIGGER:PT0M/)
+  assert.doesNotMatch(calendar, /পরীক্ষা|দ্বিতীয়/)
+  assert.equal((calendar.match(/BEGIN:VEVENT/g) ?? []).length, 2)
+  assert.equal((calendarText([item], new Date(2026, 10, 26), false).match(/BEGIN:VEVENT/g) ?? []).length, 0)
+})
+
+test('details export escapes calendar syntax and folds by UTF-8 bytes', () => {
+  const withDetails = calendarText([{ ...item, instructions: item.instructions.repeat(8) }], new Date(2026, 10, 23, 9), true)
+  const unfolded = withDetails.replace(/\r\n /g, '')
+  assert.ok(unfolded.includes('পরীক্ষা\\, ওষুধ'))
+  assert.ok(unfolded.includes('নোট\\; \\\\ একটি লাইন\\n'))
+  assert.ok(withDetails.split('\r\n').every(line => Buffer.byteLength(line) <= 75))
+})

@@ -1,0 +1,519 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import {
+  Bell, CalendarDays, Check, ChevronLeft, ChevronRight, ClipboardList, Clock3, Download, FileJson,
+  FileUp, ListChecks, PackagePlus, Pencil, Pill, Plus, ShieldCheck, Trash2, X,
+} from '@lucide/vue'
+import {
+  calendarText, checkKey, civilDate, dayKey, MAX_MEDICINES, MAX_TIMES,
+  moveDay, parseSchedule, slotsFor, timeKey, type Medicine, type Slot,
+} from './model'
+
+const storageKey = 'oshudh-sathi-v1'
+const closedNotice = 'অ্যাপ বন্ধ থাকলে বা ব্রাউজার অ্যাপটি স্থগিত করলে অ্যাপের রিমাইন্ডার বাজবে না।'
+const dateLabel = new Intl.DateTimeFormat('bn-BD', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })
+const briefDate = new Intl.DateTimeFormat('bn-BD', { day: 'numeric', month: 'long' })
+const digits = new Intl.NumberFormat('bn-BD', { useGrouping: false })
+
+interface Saved {
+  medicines: Medicine[]
+  checks: Record<string, true>
+  refills: Record<string, string>
+  notifications: boolean
+}
+
+const storageError = ref('')
+function readSaved(): Saved {
+  const empty: Saved = { medicines: [], checks: {}, refills: {}, notifications: false }
+  try {
+    const raw = localStorage.getItem(storageKey)
+    if (!raw) return empty
+    const saved = JSON.parse(raw)
+    return {
+      medicines: parseSchedule(JSON.stringify({ version: 1, medicines: saved.medicines })),
+      checks: saved.checks ?? {},
+      refills: saved.refills ?? {},
+      notifications: saved.notifications === true,
+    }
+  } catch {
+    storageError.value = 'সংরক্ষিত তথ্য পড়তে সমস্যা হয়েছে।'
+    return empty
+  }
+}
+
+const data = reactive(readSaved())
+function persist() {
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(data))
+    storageError.value = ''
+  } catch {
+    storageError.value = 'এই ডিভাইসে তথ্য সংরক্ষণ করা যায়নি। পাতা বন্ধ করার আগে সময়সূচির ফাইল রাখুন।'
+  }
+}
+
+const tabs = [
+  { id: 'today', label: 'দৈনিক তালিকা', icon: ListChecks },
+  { id: 'medicines', label: 'ওষুধের তালিকা', icon: ClipboardList },
+  { id: 'sharing', label: 'শেয়ার ও সেটিংস', icon: ShieldCheck },
+] as const
+const active = ref<(typeof tabs)[number]['id']>('today')
+const currentTime = ref(new Date())
+const today = computed(() => dayKey(currentTime.value))
+const pickedDay = ref(today.value)
+const slots = computed(() => slotsFor(data.medicines, pickedDay.value))
+const checkedCount = computed(() => slots.value.filter(slot => isChecked(slot)).length)
+const dueCount = computed(() => slots.value.filter(slot => isDue(slot)).length)
+const refills = computed(() => data.medicines.filter(medicine => medicine.refill)
+  .sort((a, b) => a.refill.localeCompare(b.refill)))
+const notice = ref('')
+const permission = ref<NotificationPermission | 'unsupported'>(
+  'Notification' in window ? Notification.permission : 'unsupported',
+)
+const includeDetails = ref(false)
+const importPreview = ref<Medicine[] | null>(null)
+const fileInput = ref<HTMLInputElement>()
+const importMessage = ref('')
+const editor = ref<HTMLDialogElement>()
+const removal = ref<HTMLDialogElement>()
+const removeTarget = ref<Medicine>()
+const editError = ref('')
+const nameInput = ref<HTMLInputElement>()
+
+function emptyMedicine(): Medicine {
+  return { id: '', name: '', instructions: '', times: [''], start: today.value, end: '', refill: '' }
+}
+
+const draft = ref<Medicine>(emptyMedicine())
+
+function formatTime(time: string): string {
+  return time.replace(/[0-9]/g, (digit) => digits.format(Number(digit)))
+}
+
+function isChecked(slot: Slot): boolean {
+  return data.checks[checkKey(slot, pickedDay.value)] === true
+}
+
+function isDue(slot: Slot): boolean {
+  return !isChecked(slot) && pickedDay.value === today.value && slot.time <= timeKey(currentTime.value)
+}
+
+function toggleCheck(slot: Slot) {
+  const key = checkKey(slot, pickedDay.value)
+  if (data.checks[key]) delete data.checks[key]
+  else data.checks[key] = true
+  persist()
+}
+
+function changeDay(amount: number) {
+  pickedDay.value = moveDay(pickedDay.value, amount)
+}
+
+function openEditor(medicine?: Medicine) {
+  draft.value = medicine ? { ...medicine, times: [...medicine.times] } : emptyMedicine()
+  editError.value = ''
+  editor.value?.showModal()
+  nameInput.value?.focus()
+}
+
+function removeTime(index: number) {
+  draft.value.times.splice(index, 1)
+}
+
+function saveMedicine() {
+  if (!draft.value.id && data.medicines.length >= MAX_MEDICINES) {
+    editError.value = 'এই তালিকায় সর্বোচ্চ ১০০টি ওষুধ রাখা যায়।'
+    return
+  }
+  try {
+    const [medicine] = parseSchedule(JSON.stringify({
+      version: 1,
+      medicines: [{ ...draft.value, id: draft.value.id || crypto.randomUUID() }],
+    }))
+    const index = data.medicines.findIndex(item => item.id === medicine.id)
+    if (index === -1) data.medicines.push(medicine)
+    else data.medicines[index] = medicine
+    persist()
+    editor.value?.close()
+    notice.value = 'সময়সূচি সংরক্ষণ করা হয়েছে।'
+  } catch {
+    editError.value = 'নাম, তারিখ ও সময় দেখুন। একই সময় একবার লিখুন এবং শেষ তারিখ শুরুর আগে দেবেন না।'
+  }
+}
+
+function confirmRemoval(medicine: Medicine) {
+  removeTarget.value = medicine
+  removal.value?.showModal()
+}
+
+function removeMedicine() {
+  const id = removeTarget.value?.id
+  if (!id) return
+  data.medicines = data.medicines.filter(medicine => medicine.id !== id)
+  for (const key of Object.keys(data.checks)) {
+    if (key.split('/')[1] === id) delete data.checks[key]
+  }
+  delete data.refills[id]
+  persist()
+  removal.value?.close()
+  notice.value = 'ওষুধ ও তার নেওয়ার ইতিহাস মুছে ফেলা হয়েছে।'
+}
+
+function recordRefill(medicine: Medicine) {
+  data.refills[medicine.id] = today.value
+  medicine.refill = ''
+  persist()
+  notice.value = 'রিফিলের তারিখ রাখা হয়েছে। পরের তারিখ ওষুধের তালিকা থেকে দিতে পারেন।'
+}
+
+function download(name: string, content: string, type: string) {
+  const url = URL.createObjectURL(new Blob([content], { type }))
+  const link = document.createElement('a')
+  link.href = url
+  link.download = name
+  link.click()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+function exportCalendar() {
+  const content = calendarText(data.medicines, new Date(), includeDetails.value)
+  if (!content.includes('BEGIN:VEVENT')) {
+    notice.value = 'ক্যালেন্ডারে দেওয়ার মতো পরবর্তী কোনো সময় নেই।'
+    return
+  }
+  download('oshudh-reminders.ics', content, 'text/calendar;charset=utf-8')
+  notice.value = 'ক্যালেন্ডারের ফাইল তৈরি হয়েছে। ফোনে আমদানি করে সময় ও অ্যালার্ম মিলিয়ে নিন।'
+}
+
+function exportSchedule() {
+  const content = JSON.stringify({ version: 1, medicines: data.medicines }, null, 2)
+  download('oshudh-schedule.json', content, 'application/json;charset=utf-8')
+  notice.value = 'সময়সূচির ফাইল তৈরি হয়েছে। ফাইলে ব্যক্তিগত তথ্য রয়েছে।'
+}
+
+async function pickImport(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  importMessage.value = ''
+  importPreview.value = null
+  try {
+    if (file.size > 1_000_000) throw new Error('File too large')
+    importPreview.value = parseSchedule(await file.text())
+    if (!importPreview.value.length) importMessage.value = 'এই ফাইলে কোনো ওষুধ নেই।'
+  } catch {
+    importMessage.value = 'ফাইলটি পড়া যায়নি। ওষুধসাথী থেকে রপ্তানি করা সঠিক JSON ফাইল বেছে নিন।'
+  }
+}
+
+function addImported() {
+  if (!importPreview.value) return
+  // Keep a shared schedule's ID so importing it again cannot create a second checklist.
+  const signature = ({ name, times, start, end }: Medicine) => JSON.stringify([name, times, start, end])
+  const existing = new Set(data.medicines.map(signature))
+  const ids = new Set(data.medicines.map(medicine => medicine.id))
+  const additions = []
+  for (const medicine of importPreview.value) {
+    const key = signature(medicine)
+    if (!ids.has(medicine.id) && !existing.has(key)) {
+      additions.push(medicine)
+      existing.add(key)
+    }
+  }
+  if (data.medicines.length + additions.length > MAX_MEDICINES) {
+    importMessage.value = 'সব ওষুধ যোগ করলে তালিকায় ১০০টির বেশি হয়ে যাবে।'
+    return
+  }
+  data.medicines.push(...additions)
+  persist()
+  const skipped = importPreview.value.length - additions.length
+  importMessage.value = `${digits.format(additions.length)}টি সময়সূচি যোগ হয়েছে।`
+  if (skipped) importMessage.value += ` আগে থাকা ${digits.format(skipped)}টি বাদ গেছে। বদলাতে ওষুধের তালিকা থেকে সম্পাদনা করুন।`
+  importPreview.value = null
+}
+
+let lastTick = new Date()
+let tickId: number | undefined
+
+function tick() {
+  const now = new Date()
+  const wasFollowingToday = pickedDay.value === today.value
+  currentTime.value = now
+  if (wasFollowingToday) pickedDay.value = today.value
+  const previous = lastTick
+  lastTick = now
+  if (!data.notifications || permission.value !== 'granted') return
+  const lastMinute = new Date(previous)
+  lastMinute.setSeconds(0, 0)
+  const twoMinutesAgo = now.getTime() - 120_000
+  for (const slot of slotsFor(data.medicines, today.value)) {
+    const scheduled = new Date(`${today.value}T${slot.time}:00`).getTime()
+    if (scheduled <= lastMinute.getTime() || scheduled < twoMinutesAgo || scheduled > now.getTime()) continue
+    if (data.checks[checkKey(slot, today.value)]) continue
+    try {
+      new Notification('ওষুধের সময় হয়েছে', { body: 'ওষুধসাথীতে আপনার দৈনিক তালিকা দেখুন।', tag: 'oshudh-due' })
+      break
+    } catch {
+      permission.value = 'unsupported'
+      data.notifications = false
+      persist()
+      return
+    }
+  }
+}
+
+async function toggleNotifications() {
+  if (data.notifications) {
+    data.notifications = false
+    persist()
+    return
+  }
+  if (permission.value === 'unsupported') return
+  try {
+    permission.value = await Notification.requestPermission()
+    if (permission.value === 'granted') {
+      const test = new Notification('ওষুধসাথীর বিজ্ঞপ্তি চালু', { body: 'অ্যাপ খোলা থাকলে সময়ের বিজ্ঞপ্তি পাবেন।', tag: 'oshudh-test' })
+      window.setTimeout(() => test.close(), 4000)
+      lastTick = new Date()
+      data.notifications = true
+      persist()
+    }
+  } catch {
+    permission.value = 'unsupported'
+  }
+}
+
+function onStorage(event: StorageEvent) {
+  if (event.key === storageKey || event.key === null) Object.assign(data, readSaved())
+}
+
+onMounted(() => {
+  tickId = window.setInterval(tick, 1000)
+  document.addEventListener('visibilitychange', tick)
+  window.addEventListener('storage', onStorage)
+})
+
+onUnmounted(() => {
+  clearInterval(tickId)
+  document.removeEventListener('visibilitychange', tick)
+  window.removeEventListener('storage', onStorage)
+})
+</script>
+
+<template>
+  <a class="skip" href="#main">মূল অংশে যান</a>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <button type="button" class="brand" @click="active = 'today'">
+        <span class="brand-mark"><Pill aria-hidden="true" /></span>
+        ওষুধসাথী
+      </button>
+      <span class="private"><ShieldCheck aria-hidden="true" :size="19" /> তথ্য এই ডিভাইসে থাকে</span>
+    </div>
+  </header>
+  <main id="main" class="shell">
+    <nav class="navigation" aria-label="মূল নেভিগেশন">
+      <button v-for="tab in tabs" :key="tab.id" type="button" class="nav-item"
+        :aria-current="active === tab.id ? 'page' : undefined" @click="active = tab.id">
+        <component :is="tab.icon" :size="22" aria-hidden="true" />
+        {{ tab.label }}
+      </button>
+    </nav>
+    <p v-if="storageError" class="alert" role="alert">{{ storageError }}</p>
+    <p v-if="notice" class="message" role="status">
+      {{ notice }}
+      <button class="icon quiet" type="button" aria-label="বার্তা বন্ধ করুন" @click="notice = ''"><X :size="20" /></button>
+    </p>
+
+    <section v-if="active === 'today'" aria-labelledby="day-heading">
+      <div class="heading">
+        <div>
+          <p class="date-header">{{ dateLabel.format(civilDate(pickedDay)) }}</p>
+          <h1 id="day-heading">{{ pickedDay === today ? 'আজকের ওষুধ' : 'দিনের ওষুধ' }}</h1>
+        </div>
+        <button class="button primary" type="button" @click="openEditor()"><Plus aria-hidden="true" /> নতুন ওষুধ</button>
+      </div>
+
+      <div class="daily-grid">
+        <section class="panel itinerary" aria-labelledby="checklist-heading">
+          <div class="panel-heading">
+            <h2 id="checklist-heading"><Clock3 aria-hidden="true" /> সময়ের তালিকা</h2>
+            <div class="day-controls">
+              <button class="icon outline" type="button" aria-label="আগের দিন" @click="changeDay(-1)"><ChevronLeft /></button>
+              <button class="button outline today-button" type="button" @click="pickedDay = today">আজ</button>
+              <button class="icon outline" type="button" aria-label="পরের দিন" @click="changeDay(1)"><ChevronRight /></button>
+            </div>
+          </div>
+          <div v-if="slots.length" class="progress-block">
+            <div class="progress-label">
+              <span>{{ digits.format(slots.length) }} বারের মধ্যে {{ digits.format(checkedCount) }} বার নেওয়া হয়েছে</span>
+              <strong v-if="dueCount">{{ digits.format(dueCount) }} বারের সময় হয়েছে</strong>
+            </div>
+            <progress :value="checkedCount" :max="slots.length" aria-label="ওষুধ নেওয়ার অগ্রগতি" />
+          </div>
+          <ul v-if="slots.length" class="slots">
+            <li v-for="slot in slots" :key="checkKey(slot, pickedDay)" class="slot"
+              :class="{ checked: isChecked(slot), due: isDue(slot) }">
+              <time :datetime="slot.time">{{ formatTime(slot.time) }}</time>
+              <div class="slot-copy">
+                <strong>{{ slot.medicine.name }}</strong>
+                <p v-if="slot.medicine.instructions">{{ slot.medicine.instructions }}</p>
+                <span v-if="isDue(slot)" class="slot-status">সময় হয়েছে</span>
+              </div>
+              <button v-if="pickedDay <= today" class="button check-button" type="button"
+                :aria-pressed="isChecked(slot)"
+                :aria-label="`${slot.medicine.name}, ${formatTime(slot.time)} · ${isChecked(slot) ? 'নেওয়া হয়েছে' : 'নেওয়া হয়েছে হিসেবে টিক দিন'}`"
+                @click="toggleCheck(slot)">
+                <Check v-if="isChecked(slot)" aria-hidden="true" :size="20" />
+                {{ isChecked(slot) ? 'নেওয়া হয়েছে' : 'টিক দিন' }}
+              </button>
+            </li>
+          </ul>
+          <div v-else class="empty">
+            <span class="empty-icon"><ClipboardList aria-hidden="true" :size="31" /></span>
+            <h3>এই দিনের তালিকা খালি</h3>
+            <p>{{ data.medicines.length ? 'আগের বা পরের দিন দেখতে তীর ব্যবহার করুন।' : 'ওষুধের নাম ও আপনার নির্ধারিত সময় যোগ করলে এখানে দেখা যাবে।' }}</p>
+          </div>
+        </section>
+
+        <aside class="sidebar">
+          <section class="panel side-panel" aria-labelledby="refill-heading">
+            <div class="side-icon refill-icon"><PackagePlus aria-hidden="true" /></div>
+            <h2 id="refill-heading">রিফিলের হিসাব</h2>
+            <ul v-if="refills.length" class="refills">
+              <li v-for="medicine in refills" :key="medicine.id">
+                <strong>{{ medicine.name }}</strong>
+                <p :class="{ 'refill-due': medicine.refill <= today }">
+                  {{ medicine.refill <= today ? 'রিফিলের তারিখ হয়েছে · ' : '' }}{{ briefDate.format(civilDate(medicine.refill)) }}
+                </p>
+                <button type="button" class="button outline" @click="recordRefill(medicine)"><Check aria-hidden="true" :size="18" /> রিফিল করেছি</button>
+              </li>
+            </ul>
+            <p v-else>ওষুধ যোগ বা সম্পাদনার সময় পরের রিফিলের তারিখ দিতে পারেন।</p>
+          </section>
+          <section class="panel side-panel note-panel" aria-labelledby="reminder-heading">
+            <div class="side-icon reminder-icon"><Bell aria-hidden="true" /></div>
+            <h2 id="reminder-heading">রিমাইন্ডার</h2>
+            <p>{{ closedNotice }}</p>
+            <button type="button" class="button outline" @click="active = 'sharing'">রিমাইন্ডার সেটিংস</button>
+          </section>
+        </aside>
+      </div>
+    </section>
+
+    <section v-else-if="active === 'medicines'" aria-labelledby="list-heading">
+      <div class="heading">
+        <h1 id="list-heading">ওষুধের তালিকা</h1>
+        <button class="button primary" type="button" @click="openEditor()"><Plus aria-hidden="true" /> নতুন ওষুধ</button>
+      </div>
+      <ul v-if="data.medicines.length" class="medicine-list">
+        <li v-for="medicine in data.medicines" :key="medicine.id" class="panel medicine">
+          <div>
+            <h2>{{ medicine.name }}</h2>
+            <p v-if="medicine.instructions" class="instructions">{{ medicine.instructions }}</p>
+            <p>প্রতিদিন {{ medicine.times.map(formatTime).join(' · ') }}</p>
+            <p>শুরু {{ briefDate.format(civilDate(medicine.start)) }}<template v-if="medicine.end"> · শেষ {{ briefDate.format(civilDate(medicine.end)) }}</template></p>
+            <p v-if="medicine.refill">পরের রিফিল {{ briefDate.format(civilDate(medicine.refill)) }}</p>
+            <p v-if="data.refills[medicine.id]">শেষ রিফিল {{ briefDate.format(civilDate(data.refills[medicine.id])) }}</p>
+          </div>
+          <div class="medicine-actions">
+            <button class="button outline" type="button" @click="openEditor(medicine)"><Pencil :size="18" aria-hidden="true" /> সম্পাদনা</button>
+            <button class="button danger-outline" type="button" @click="confirmRemoval(medicine)"><Trash2 :size="18" aria-hidden="true" /> মুছুন</button>
+          </div>
+        </li>
+      </ul>
+      <div v-else class="panel empty">
+        <span class="empty-icon"><Pill aria-hidden="true" :size="30" /></span>
+        <h2>এখনো কোনো ওষুধ যোগ করা হয়নি</h2>
+        <p>নতুন ওষুধ বোতাম থেকে প্রতিদিনের সময় লিখুন।</p>
+      </div>
+    </section>
+
+    <section v-else aria-labelledby="sharing-heading">
+      <div class="heading"><h1 id="sharing-heading">শেয়ার ও সেটিংস</h1></div>
+      <div class="settings-grid">
+        <section class="panel settings-panel">
+          <h2><Bell aria-hidden="true" /> ব্রাউজার বিজ্ঞপ্তি</h2>
+          <p>সময় হলে দৈনিক তালিকায় দেখা যাবে। চাইলে এই ব্রাউজারে সাধারণ বিজ্ঞপ্তিও চালু করুন।</p>
+          <p class="boundary">{{ closedNotice }}</p>
+          <p v-if="permission === 'unsupported'" role="status">এই ব্রাউজারে অ্যাপ খোলা অবস্থার বিজ্ঞপ্তি ব্যবহার করা যাচ্ছে না।</p>
+          <p v-else-if="permission === 'denied'" role="status">ব্রাউজার বিজ্ঞপ্তির অনুমতি দেয়নি। ব্রাউজারের সাইট সেটিংস থেকে অনুমতি বদলাতে পারেন।</p>
+          <button v-else class="button outline" type="button" :aria-pressed="data.notifications && permission === 'granted'" @click="toggleNotifications">
+            {{ data.notifications && permission === 'granted' ? 'বিজ্ঞপ্তি বন্ধ করুন' : 'বিজ্ঞপ্তি চালু করুন' }}
+          </button>
+        </section>
+
+        <section class="panel settings-panel">
+          <h2><CalendarDays aria-hidden="true" /> ফোনের ক্যালেন্ডার</h2>
+          <p>পরবর্তী সময়গুলোর জন্য .ics ফাইল তৈরি করুন। আমদানি করে ফোনে সময়, পুনরাবৃত্তি ও অ্যালার্ম ঠিক আছে কিনা মিলিয়ে নিন।</p>
+          <p class="boundary">{{ closedNotice }} আমদানি করা অ্যালার্ম ফোনের ক্যালেন্ডার চালায়। ক্যালেন্ডারটি অন্যদের সাথে শেয়ার করা বা ক্লাউডে সিঙ্ক হতে পারে।</p>
+          <label class="check-label"><input v-model="includeDetails" type="checkbox" /> ওষুধের নাম ও লেখা নির্দেশনা ফাইলে রাখুন</label>
+          <p class="hint">সাধারণ ফাইলেও ওষুধ নেওয়ার সময়গুলো থাকে। সময়সূচি বদলালে ফোনের ক্যালেন্ডারেও আলাদা করে বদলান।</p>
+          <button class="button outline" type="button" :disabled="!data.medicines.length" @click="exportCalendar"><Download aria-hidden="true" :size="20" /> ক্যালেন্ডার ফাইল</button>
+        </section>
+
+        <section class="panel settings-panel schedule-sharing">
+          <h2><FileJson aria-hidden="true" /> পরিবারের সাথে সময়সূচি শেয়ার</h2>
+          <p>JSON ফাইলে ওষুধের নাম, লেখা নির্দেশনা, সময় এবং রিফিলের পরের তারিখ থাকে। ফাইলটি শুধু বিশ্বস্ত ব্যক্তিকে দিন। নেওয়ার টিক ও শেষ রিফিলের ইতিহাস এই ডিভাইসে থাকে।</p>
+          <p class="boundary">অন্য ডিভাইসে ফাইল খুলে সময়সূচি যোগ করতে হবে। দুই ডিভাইসে পরের পরিবর্তনগুলো আলাদা থাকবে।</p>
+          <div class="button-row">
+            <button class="button outline" type="button" :disabled="!data.medicines.length" @click="exportSchedule"><Download aria-hidden="true" :size="20" /> সময়সূচি রপ্তানি</button>
+            <button class="button outline" type="button" @click="fileInput?.click()"><FileUp aria-hidden="true" :size="20" /> সময়সূচি আমদানি</button>
+            <input ref="fileInput" type="file" accept=".json,application/json" hidden @change="pickImport" />
+          </div>
+          <p v-if="importMessage" role="status">{{ importMessage }}</p>
+          <div v-if="importPreview?.length" class="import-preview">
+            <h3>ফাইলে {{ digits.format(importPreview.length) }}টি ওষুধ</h3>
+            <ul>
+              <li v-for="medicine in importPreview" :key="medicine.id">{{ medicine.name }} · {{ medicine.times.map(formatTime).join(' · ') }}</li>
+            </ul>
+            <p class="hint">নতুন সময়সূচি যোগ হবে। আগে থাকা সময়সূচি বদলাতে ওষুধের তালিকা থেকে সম্পাদনা করুন।</p>
+            <div class="button-row">
+              <button type="button" class="button primary" @click="addImported">সময়সূচি যোগ করুন</button>
+              <button type="button" class="button outline" @click="importPreview = null">বাতিল</button>
+            </div>
+          </div>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <dialog ref="editor" aria-labelledby="editor-heading">
+    <form @submit.prevent="saveMedicine">
+      <div class="dialog-top">
+        <h2 id="editor-heading">{{ draft.id ? 'ওষুধ সম্পাদনা' : 'নতুন ওষুধ' }}</h2>
+        <button type="button" class="icon quiet" aria-label="বন্ধ করুন" @click="editor?.close()"><X /></button>
+      </div>
+      <p class="hint">আপনার কাছে থাকা সময় ও নির্দেশনা হুবহু লিখুন। {{ closedNotice }}</p>
+      <label class="field">ওষুধের নাম <input ref="nameInput" v-model="draft.name" required maxlength="100" /></label>
+      <label class="field">আপনার লেখা নির্দেশনা (ঐচ্ছিক) <textarea v-model="draft.instructions" rows="2" maxlength="500"></textarea></label>
+      <fieldset>
+        <legend>প্রতিদিনের সময়</legend>
+        <div v-for="(_, i) in draft.times" :key="i" class="time-field">
+          <input v-model="draft.times[i]" :aria-label="`ওষুধের সময় ${digits.format(i + 1)}`" type="time" required />
+          <button v-if="draft.times.length > 1" type="button" class="icon outline" :aria-label="`সময় ${digits.format(i + 1)} বাদ দিন`" @click="removeTime(i)"><X :size="19" /></button>
+        </div>
+        <button v-if="draft.times.length < MAX_TIMES" class="button outline" type="button" @click="draft.times.push('')"><Plus :size="18" aria-hidden="true" /> আরেকটি সময়</button>
+      </fieldset>
+      <div class="dates">
+        <label class="field">শুরুর তারিখ <input v-model="draft.start" type="date" required /></label>
+        <label class="field">শেষের তারিখ (ঐচ্ছিক) <input v-model="draft.end" type="date" :min="draft.start" /></label>
+      </div>
+      <label class="field">পরের রিফিলের তারিখ (ঐচ্ছিক) <input v-model="draft.refill" type="date" /></label>
+      <p v-if="editError" class="alert" role="alert">{{ editError }}</p>
+      <div class="button-row">
+        <button type="submit" class="button primary">সংরক্ষণ করুন</button>
+        <button type="button" class="button outline" @click="editor?.close()">বাতিল</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog ref="removal" aria-labelledby="remove-heading">
+    <div class="dialog-top"><h2 id="remove-heading">ওষুধটি মুছবেন?</h2></div>
+    <p>{{ removeTarget?.name }} ও এর নেওয়া এবং রিফিলের ইতিহাস এই ডিভাইস থেকে মুছে যাবে।</p>
+    <div class="button-row">
+      <button type="button" class="button outline" autofocus @click="removal?.close()">বাতিল</button>
+      <button type="button" class="button danger-outline" @click="removeMedicine">মুছে ফেলুন</button>
+    </div>
+  </dialog>
+</template>
