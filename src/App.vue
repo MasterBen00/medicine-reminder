@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ThemeToggle from './ThemeToggle.vue'
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import {
   Bell, CalendarDays, Check, ChevronLeft, ChevronRight, ClipboardList, Clock3, Download, FileJson,
@@ -308,7 +309,10 @@ onUnmounted(() => {
         <span class="brand-mark"><Pill aria-hidden="true" /></span>
         ওষুধসাথী
       </button>
-      <span class="private"><ShieldCheck aria-hidden="true" :size="19" /> তথ্য এই ডিভাইসে থাকে</span>
+      <div class="header-actions">
+        <span class="private"><ShieldCheck aria-hidden="true" :size="19" /> তথ্য এই ডিভাইসে থাকে</span>
+        <ThemeToggle light-label="হালকা থিম চালু করুন" dark-label="গাঢ় থিম চালু করুন" />
+      </div>
     </div>
   </header>
   <main id="main" class="shell">
@@ -373,6 +377,7 @@ onUnmounted(() => {
             <span class="empty-icon"><ClipboardList aria-hidden="true" :size="31" /></span>
             <h3>এই দিনের তালিকা খালি</h3>
             <p>{{ data.medicines.length ? 'আগের বা পরের দিন দেখতে তীর ব্যবহার করুন।' : 'ওষুধের নাম ও আপনার নির্ধারিত সময় যোগ করলে এখানে দেখা যাবে।' }}</p>
+            <button v-if="!data.medicines.length" class="button outline empty-action" type="button" @click="openEditor()"><Plus aria-hidden="true" /> প্রথম ওষুধ যোগ করুন</button>
           </div>
         </section>
 
