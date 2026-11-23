@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { calendarText, checkKey, dayKey, parseSchedule, slotsFor } from '../src/model.ts'
+import { calendarText, checkKey, dayKey, parseSaved, parseSchedule, slotsFor } from '../src/model.ts'
 
 const item = {
   id: 'fixture',
@@ -49,4 +49,23 @@ test('details export escapes calendar syntax and folds by UTF-8 bytes', () => {
   assert.ok(unfolded.includes('পরীক্ষা\\, ওষুধ'))
   assert.ok(unfolded.includes('নোট\\; \\\\ একটি লাইন\\n'))
   assert.ok(withDetails.split('\r\n').every(line => Buffer.byteLength(line) <= 75))
+})
+
+test('saved state keeps valid medicines when one entry is damaged and drops malformed history', () => {
+  const raw = JSON.stringify({
+    medicines: [item, { ...item, id: 'broken', times: ['25:00'] }, { ...item }],
+    checks: { '2026-11-23/fixture/08:00': true, bad: 'yes' },
+    refills: { fixture: '2026-11-20', other: 'never' },
+    notifications: true,
+  })
+  const saved = parseSaved(raw)
+  assert.deepEqual(saved.medicines.map(medicine => medicine.id), ['fixture'])
+  assert.equal(saved.dropped, 2)
+  assert.deepEqual(saved.checks, { '2026-11-23/fixture/08:00': true })
+  assert.deepEqual(saved.refills, { fixture: '2026-11-20' })
+  assert.equal(saved.notifications, true)
+  assert.deepEqual(parseSaved(JSON.stringify({ medicines: [item], checks: ['x'], refills: null })).checks, {})
+  assert.equal(parseSaved('{}').dropped, 0)
+  assert.throws(() => parseSaved('null'))
+  assert.throws(() => parseSaved('{oops'))
 })

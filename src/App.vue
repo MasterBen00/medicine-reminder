@@ -7,7 +7,7 @@ import {
 } from '@lucide/vue'
 import {
   calendarText, checkKey, civilDate, dayKey, MAX_MEDICINES, MAX_TIMES,
-  moveDay, parseSchedule, slotsFor, timeKey, type Medicine, type Slot,
+  moveDay, parseSaved, parseSchedule, slotsFor, timeKey, type Medicine, type Slot,
 } from './model'
 
 const storageKey = 'oshudh-sathi-v1'
@@ -24,19 +24,25 @@ interface Saved {
 }
 
 const storageError = ref('')
+// Keeps an unreadable copy so the next save cannot silently overwrite the only one.
+function keepBackup(raw: string) {
+  try { localStorage.setItem(`${storageKey}-backup`, raw) } catch { /* Best effort only. */ }
+}
+
 function readSaved(): Saved {
   const empty: Saved = { medicines: [], checks: {}, refills: {}, notifications: false }
+  let raw: string | null = null
   try {
-    const raw = localStorage.getItem(storageKey)
+    raw = localStorage.getItem(storageKey)
     if (!raw) return empty
-    const saved = JSON.parse(raw)
-    return {
-      medicines: parseSchedule(JSON.stringify({ version: 1, medicines: saved.medicines })),
-      checks: saved.checks ?? {},
-      refills: saved.refills ?? {},
-      notifications: saved.notifications === true,
+    const { dropped, ...saved } = parseSaved(raw)
+    if (dropped) {
+      keepBackup(raw)
+      storageError.value = `সংরক্ষিত ${digits.format(dropped)}টি ওষুধের তথ্য পড়া যায়নি। বাকি তালিকা দেখানো হচ্ছে।`
     }
+    return saved
   } catch {
+    if (raw) keepBackup(raw)
     storageError.value = 'সংরক্ষিত তথ্য পড়তে সমস্যা হয়েছে।'
     return empty
   }
@@ -243,6 +249,8 @@ function tick() {
   if (wasFollowingToday) pickedDay.value = today.value
   const previous = lastTick
   lastTick = now
+  // Follow permission changes made in browser settings while the app is open.
+  if (permission.value !== 'unsupported' && 'Notification' in window) permission.value = Notification.permission
   if (!data.notifications || permission.value !== 'granted') return
   const lastMinute = new Date(previous)
   lastMinute.setSeconds(0, 0)
@@ -264,7 +272,7 @@ function tick() {
 }
 
 async function toggleNotifications() {
-  if (data.notifications) {
+  if (data.notifications && permission.value === 'granted') {
     data.notifications = false
     persist()
     return

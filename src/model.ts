@@ -84,6 +84,42 @@ export function parseSchedule(raw: string): Medicine[] {
   })
 }
 
+export interface SavedState {
+  medicines: Medicine[]
+  checks: Record<string, true>
+  refills: Record<string, string>
+  notifications: boolean
+  dropped: number
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+// Restores saved state item by item so one damaged entry cannot erase the whole schedule.
+export function parseSaved(raw: string): SavedState {
+  const saved: unknown = JSON.parse(raw)
+  if (!isRecord(saved)) throw new Error('Invalid saved state')
+  const list = Array.isArray(saved.medicines) ? saved.medicines.slice(0, MAX_MEDICINES) : []
+  const medicines: Medicine[] = []
+  for (const item of list) {
+    try {
+      const [medicine] = parseSchedule(JSON.stringify({ version: 1, medicines: [item] }))
+      if (!medicines.some(existing => existing.id === medicine.id)) medicines.push(medicine)
+    } catch { /* Skip only the damaged entry. */ }
+  }
+  const checks: Record<string, true> = {}
+  if (isRecord(saved.checks)) {
+    for (const [key, value] of Object.entries(saved.checks)) if (value === true) checks[key] = true
+  }
+  const refills: Record<string, string> = {}
+  if (isRecord(saved.refills)) {
+    for (const [key, value] of Object.entries(saved.refills)) if (isDate(value)) refills[key] = value
+  }
+  const total = Array.isArray(saved.medicines) ? saved.medicines.length : saved.medicines === undefined ? 0 : 1
+  return { medicines, checks, refills, notifications: saved.notifications === true, dropped: total - medicines.length }
+}
+
 function escapeText(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/\r\n|\n|\r/g, '\\n').replace(/([,;])/g, '\\$1')
 }
