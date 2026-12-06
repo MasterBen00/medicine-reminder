@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { calendarText, checkKey, dayKey, parseSaved, parseSchedule, slotsFor } from '../src/model.ts'
+import * as model from '../src/model.ts'
+const { calendarText, checkKey, dayKey, parseSaved, parseSchedule, slotsFor } = model
 
 const item = {
   id: 'fixture',
@@ -12,6 +13,32 @@ const item = {
   refill: '2026-11-26',
 }
 
+test('a private backup round-trips schedules, old dose history and recorded refill dates', () => {
+  const data = {
+    medicines: [item],
+    checks: { '2026-11-20/fixture/07:30': true },
+    refills: { fixture: '2026-11-21' },
+  }
+  const backedUp = model.exportBackup({ ...data, notifications: true })
+  assert.deepEqual(model.parseBackup(backedUp), data)
+  assert.throws(() => parseSchedule(backedUp))
+  assert.throws(() => model.parseBackup(JSON.stringify({ version: 1, medicines: [item] })))
+})
+
+test('a private backup rejects malformed or orphaned history', () => {
+  const base = { medicines: [item], checks: {}, refills: {} }
+  for (const invalid of [
+    { checks: { '2026-02-30/fixture/08:00': true } },
+    { checks: { '2026-02-01/missing/08:00': true } },
+    { checks: { '2026-02-01/fixture/24:00': true } },
+    { checks: { '2026-02-01/fixture/08:00': false } },
+    { refills: { missing: '2026-02-01' } },
+  ]) {
+    const raw = JSON.stringify({ format: 'oshudh-sathi-backup', version: 1, ...base, ...invalid })
+    assert.throws(() => model.parseBackup(raw))
+  }
+})
+
 test('shows only doses scheduled that day and isolates each time', () => {
   assert.deepEqual(slotsFor([item], '2026-11-22'), [])
   assert.deepEqual(slotsFor([item], '2026-11-26'), [])
@@ -22,6 +49,16 @@ test('shows only doses scheduled that day and isolates each time', () => {
 
 test('uses local civil dates', () => {
   assert.equal(dayKey(new Date(2026, 10, 23, 0, 15)), '2026-11-23')
+})
+
+test('finds newly due unchecked reminders across midnight and ignores stale times', () => {
+  const medicine = { ...item, times: ['23:57', '23:59'], end: '2026-11-23' }
+  const previous = new Date(2026, 10, 23, 23, 58, 30)
+  const now = new Date(2026, 10, 24, 0, 0, 20)
+  assert.equal(model.hasNewDueDose([medicine], {}, previous, now), true)
+  assert.equal(model.hasNewDueDose([medicine], { '2026-11-23/fixture/23:59': true }, previous, now), false)
+  assert.equal(model.hasNewDueDose([medicine], {}, new Date(2026, 10, 23, 23, 59, 5), now), false)
+  assert.equal(model.hasNewDueDose([medicine], {}, previous, new Date(2026, 10, 24, 0, 1, 1)), false)
 })
 
 test('rejects impossible dates, injected IDs, and invalid or duplicate times', () => {

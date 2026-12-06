@@ -6,8 +6,8 @@ import {
   FileUp, ListChecks, PackagePlus, Pencil, Pill, Plus, ShieldCheck, Trash2, X,
 } from '@lucide/vue'
 import {
-  calendarText, checkKey, civilDate, dayKey, MAX_MEDICINES, MAX_TIMES,
-  moveDay, parseSaved, parseSchedule, slotsFor, timeKey, type Medicine, type Slot,
+  calendarText, checkKey, civilDate, dayKey, exportBackup, hasNewDueDose, MAX_MEDICINES, MAX_TIMES,
+  moveDay, parseBackup, parseSaved, parseSchedule, slotsFor, timeKey, type LocalBackup, type Medicine, type Slot,
 } from './model'
 
 const storageKey = 'oshudh-sathi-v1'
@@ -80,6 +80,10 @@ const includeDetails = ref(false)
 const importPreview = ref<Medicine[] | null>(null)
 const fileInput = ref<HTMLInputElement>()
 const importMessage = ref('')
+const backupInput = ref<HTMLInputElement>()
+const backupPreview = ref<LocalBackup | null>(null)
+const backupMessage = ref('')
+let backupSelection = 0
 const editor = ref<HTMLDialogElement>()
 const removal = ref<HTMLDialogElement>()
 const removeTarget = ref<Medicine>()
@@ -166,10 +170,15 @@ function removeMedicine() {
 }
 
 function recordRefill(medicine: Medicine) {
-  data.refills[medicine.id] = today.value
+  data.refills = { ...data.refills, [medicine.id]: today.value }
   medicine.refill = ''
   persist()
   notice.value = 'রিফিলের তারিখ রাখা হয়েছে। পরের তারিখ ওষুধের তালিকা থেকে দিতে পারেন।'
+}
+
+function recordedRefill(history: Record<string, string>, id: string) {
+  const date = Object.hasOwn(history, id) ? history[id] : undefined
+  return date ? dateLabel.format(civilDate(date)) : ''
 }
 
 function download(name: string, content: string, type: string) {
@@ -195,6 +204,42 @@ function exportSchedule() {
   const content = JSON.stringify({ version: 1, medicines: data.medicines }, null, 2)
   download('oshudh-schedule.json', content, 'application/json;charset=utf-8')
   notice.value = 'সময়সূচির ফাইল তৈরি হয়েছে। ফাইলে ব্যক্তিগত তথ্য রয়েছে।'
+}
+
+function downloadBackup() {
+  download('oshudh-backup-' + today.value + '.json', exportBackup(data), 'application/json;charset=utf-8')
+  backupMessage.value = 'ব্যক্তিগত ব্যাকআপ তৈরি হয়েছে। ফাইলটি নিরাপদ জায়গায় রাখুন।'
+}
+
+async function pickBackup(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  const selection = ++backupSelection
+  backupPreview.value = null
+  backupMessage.value = ''
+  try {
+    const backup = parseBackup(await file.text())
+    if (selection === backupSelection) backupPreview.value = backup
+  } catch {
+    if (selection === backupSelection) backupMessage.value = 'এই ফাইলটি পড়া যায়নি। ওষুধসাথীর ব্যক্তিগত ব্যাকআপ ফাইল বেছে নিন।'
+  }
+}
+
+function restoreBackup() {
+  const backup = backupPreview.value
+  if (!backup) return
+  try {
+    localStorage.setItem(storageKey, JSON.stringify({ ...backup, notifications: data.notifications }))
+  } catch {
+    backupMessage.value = 'এই ডিভাইসে ব্যাকআপ সংরক্ষণ করা যায়নি। বর্তমান তথ্য আগের মতো আছে।'
+    return
+  }
+  Object.assign(data, backup)
+  storageError.value = ''
+  backupPreview.value = null
+  backupMessage.value = 'ব্যাকআপ থেকে সময়সূচি ও ইতিহাস ফিরিয়ে আনা হয়েছে।'
 }
 
 async function pickImport(event: Event) {
@@ -252,22 +297,13 @@ function tick() {
   // Follow permission changes made in browser settings while the app is open.
   if (permission.value !== 'unsupported' && 'Notification' in window) permission.value = Notification.permission
   if (!data.notifications || permission.value !== 'granted') return
-  const lastMinute = new Date(previous)
-  lastMinute.setSeconds(0, 0)
-  const twoMinutesAgo = now.getTime() - 120_000
-  for (const slot of slotsFor(data.medicines, today.value)) {
-    const scheduled = new Date(`${today.value}T${slot.time}:00`).getTime()
-    if (scheduled <= lastMinute.getTime() || scheduled < twoMinutesAgo || scheduled > now.getTime()) continue
-    if (data.checks[checkKey(slot, today.value)]) continue
-    try {
-      new Notification('ওষুধের সময় হয়েছে', { body: 'ওষুধসাথীতে আপনার দৈনিক তালিকা দেখুন।', tag: 'oshudh-due' })
-      break
-    } catch {
-      permission.value = 'unsupported'
-      data.notifications = false
-      persist()
-      return
-    }
+  if (!hasNewDueDose(data.medicines, data.checks, previous, now)) return
+  try {
+    new Notification('ওষুধের সময় হয়েছে', { body: 'ওষুধসাথীতে আপনার দৈনিক তালিকা দেখুন।', tag: 'oshudh-due' })
+  } catch {
+    permission.value = 'unsupported'
+    data.notifications = false
+    persist()
   }
 }
 
@@ -427,7 +463,7 @@ onUnmounted(() => {
             <p>প্রতিদিন {{ medicine.times.map(formatTime).join(' · ') }}</p>
             <p>শুরু {{ briefDate.format(civilDate(medicine.start)) }}<template v-if="medicine.end"> · শেষ {{ briefDate.format(civilDate(medicine.end)) }}</template></p>
             <p v-if="medicine.refill">পরের রিফিল {{ briefDate.format(civilDate(medicine.refill)) }}</p>
-            <p v-if="data.refills[medicine.id]">শেষ রিফিল {{ briefDate.format(civilDate(data.refills[medicine.id])) }}</p>
+            <p v-if="recordedRefill(data.refills, medicine.id)">শেষ রিফিল {{ recordedRefill(data.refills, medicine.id) }}</p>
           </div>
           <div class="medicine-actions">
             <button class="button outline" type="button" @click="openEditor(medicine)"><Pencil :size="18" aria-hidden="true" /> সম্পাদনা</button>
@@ -484,6 +520,32 @@ onUnmounted(() => {
             <div class="button-row">
               <button type="button" class="button primary" @click="addImported">সময়সূচি যোগ করুন</button>
               <button type="button" class="button outline" @click="importPreview = null">বাতিল</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel settings-panel">
+          <h2><FileJson aria-hidden="true" /> ব্যক্তিগত ব্যাকআপ</h2>
+          <p>ওষুধের সময়সূচি, নেওয়ার টিক এবং শেষ রিফিলের তারিখ একটি ফাইলে রাখুন। ফাইলটি নিরাপদ জায়গায় রাখুন।</p>
+          <div class="button-row">
+            <button class="button outline" type="button" @click="downloadBackup"><Download aria-hidden="true" :size="20" /> ব্যাকআপ ডাউনলোড</button>
+            <button class="button outline" type="button" @click="backupInput?.click()"><FileUp aria-hidden="true" :size="20" /> ব্যাকআপ বেছে নিন</button>
+            <input ref="backupInput" type="file" accept=".json,application/json" hidden @change="pickBackup" />
+          </div>
+          <p v-if="backupMessage" role="status">{{ backupMessage }}</p>
+          <div v-if="backupPreview" class="import-preview">
+            <h3>ব্যাকআপে যা আছে</h3>
+            <p>{{ digits.format(backupPreview.medicines.length) }}টি ওষুধ · {{ digits.format(Object.keys(backupPreview.checks).length) }}টি নেওয়ার টিক · {{ digits.format(Object.keys(backupPreview.refills).length) }}টি শেষ রিফিলের তারিখ</p>
+            <ul v-if="backupPreview.medicines.length">
+              <li v-for="medicine in backupPreview.medicines" :key="medicine.id">
+                {{ medicine.name }} · {{ medicine.times.map(formatTime).join(' · ') }}
+                <template v-if="recordedRefill(backupPreview.refills, medicine.id)"> · শেষ রিফিল {{ recordedRefill(backupPreview.refills, medicine.id) }}</template>
+              </li>
+            </ul>
+            <p class="boundary">ফিরিয়ে আনলে এই ডিভাইসের বর্তমান ওষুধের তালিকা ও ইতিহাস ফাইলের তথ্য দিয়ে প্রতিস্থাপিত হবে।</p>
+            <div class="button-row">
+              <button type="button" class="button primary" @click="restoreBackup">ব্যাকআপ ফিরিয়ে আনুন</button>
+              <button type="button" class="button outline" @click="backupPreview = null">বাতিল</button>
             </div>
           </div>
         </section>
