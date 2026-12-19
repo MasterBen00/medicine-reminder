@@ -78,6 +78,7 @@ const permission = ref<NotificationPermission | 'unsupported'>(
 )
 const includeDetails = ref(false)
 const importPreview = ref<Medicine[] | null>(null)
+const existingSchedules = computed(() => new Map(data.medicines.map(medicine => [medicine.id, medicine])))
 const fileInput = ref<HTMLInputElement>()
 const importMessage = ref('')
 const backupInput = ref<HTMLInputElement>()
@@ -514,7 +515,15 @@ onUnmounted(() => {
           <div v-if="importPreview?.length" class="import-preview">
             <h3>ফাইলে {{ digits.format(importPreview.length) }}টি ওষুধ</h3>
             <ul>
-              <li v-for="medicine in importPreview" :key="medicine.id">{{ medicine.name }} · {{ medicine.times.map(formatTime).join(' · ') }}</li>
+              <li v-for="medicine in importPreview" :key="medicine.id">
+                {{ medicine.name }} · {{ medicine.times.map(formatTime).join(' · ') }}
+                <template v-if="existingSchedules.has(medicine.id)">
+                  <strong> · আগে থেকেই আছে</strong>
+                  <span v-if="existingSchedules.get(medicine.id)?.times.join() !== medicine.times.join()">
+                    · বর্তমানে {{ existingSchedules.get(medicine.id)?.times.map(formatTime).join(' · ') }}
+                  </span>
+                </template>
+              </li>
             </ul>
             <p class="hint">নতুন সময়সূচি যোগ হবে। আগে থাকা সময়সূচি বদলাতে ওষুধের তালিকা থেকে সম্পাদনা করুন।</p>
             <div class="button-row">
