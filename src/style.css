@@ -143,6 +143,9 @@ progress::-moz-progress-bar { background: var(--action); }
 .refills li { padding-block: .65rem; border-top: 1px solid var(--line); }
 .refills li:last-child { padding-bottom: 0; }
 .refills .refill-due { color: var(--warning); font-weight: 660; }
+.low-heading { margin-top: .9rem; }
+.slot-copy .stock { font-size: .93rem; }
+.slot-copy .stock-low, .medicine .stock-low { color: var(--warning); font-weight: 650; }
 
 .medicine-list { display: grid; gap: .65rem; }
 .medicine { display: flex; justify-content: space-between; align-items: center; gap: .95rem; padding: 1rem 1.2rem; }

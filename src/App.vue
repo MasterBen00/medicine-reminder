@@ -6,8 +6,9 @@ import {
   FileUp, ListChecks, PackagePlus, Pencil, Pill, Plus, ShieldCheck, Trash2, X,
 } from '@lucide/vue'
 import {
-  calendarText, checkKey, civilDate, dayKey, exportBackup, hasNewDueDose, MAX_MEDICINES, MAX_TIMES,
-  moveDay, parseBackup, parseSaved, parseSchedule, slotsFor, timeKey, type LocalBackup, type Medicine, type Slot,
+  addPills, calendarText, checkKey, civilDate, dayKey, daysLeft, exportBackup, hasNewDueDose, isLowStock, isPillAmount,
+  MAX_MEDICINES, MAX_PILLS, MAX_TIMES, moveDay, moveDoseTimes, newStock, parseBackup, parseSaved, parseSchedule, slotsFor,
+  takeDose, timeKey, undoDose, type LocalBackup, type Medicine, type Slot, type Stock,
 } from './model'
 
 const storageKey = 'oshudh-sathi-v1'
@@ -20,6 +21,7 @@ interface Saved {
   medicines: Medicine[]
   checks: Record<string, true>
   refills: Record<string, string>
+  stock: Record<string, Stock>
   notifications: boolean
 }
 
@@ -30,7 +32,7 @@ function keepBackup(raw: string) {
 }
 
 function readSaved(): Saved {
-  const empty: Saved = { medicines: [], checks: {}, refills: {}, notifications: false }
+  const empty: Saved = { medicines: [], checks: {}, refills: {}, stock: {}, notifications: false }
   let raw: string | null = null
   try {
     raw = localStorage.getItem(storageKey)
@@ -90,6 +92,31 @@ const removal = ref<HTMLDialogElement>()
 const removeTarget = ref<Medicine>()
 const editError = ref('')
 const nameInput = ref<HTMLInputElement>()
+const pillsDraft = ref<{ left: number | ''; perDose: number | '' }>({ left: '', perDose: '' })
+let openedPills: number | '' = ''
+const refillDialog = ref<HTMLDialogElement>()
+const refillTarget = ref<Medicine>()
+const refillAmount = ref<number | ''>('')
+const refillError = ref('')
+const lowMedicines = computed(() => data.medicines.filter(isLow))
+
+function stockOf(id: string): Stock | undefined {
+  return Object.hasOwn(data.stock, id) ? data.stock[id] : undefined
+}
+
+function isLow(medicine: Medicine): boolean {
+  const stock = stockOf(medicine.id)
+  return !!stock && isLowStock(medicine, stock, data.checks, today.value)
+}
+
+function stockText(medicine: Medicine): string {
+  const stock = stockOf(medicine.id)
+  if (!stock) return ''
+  const count = `টিক অনুযায়ী আনুমানিক ${digits.format(stock.left)}টি বাকি`
+  if (medicine.end && medicine.end < today.value) return count
+  const days = daysLeft(medicine, stock)
+  return count + (days ? ` · প্রায় ${digits.format(days)} দিনের` : ' · এক দিনের কম')
+}
 
 function emptyMedicine(): Medicine {
   return { id: '', name: '', instructions: '', times: [''], start: today.value, end: '', refill: '' }
@@ -111,8 +138,15 @@ function isDue(slot: Slot): boolean {
 
 function toggleCheck(slot: Slot) {
   const key = checkKey(slot, pickedDay.value)
-  if (data.checks[key]) delete data.checks[key]
-  else data.checks[key] = true
+  const { id } = slot.medicine
+  const stock = stockOf(id)
+  if (data.checks[key]) {
+    delete data.checks[key]
+    if (stock) data.stock[id] = undoDose(stock, key)
+  } else {
+    data.checks[key] = true
+    if (stock) data.stock[id] = takeDose(stock, key)
+  }
   persist()
 }
 
@@ -122,6 +156,9 @@ function changeDay(amount: number) {
 
 function openEditor(medicine?: Medicine) {
   draft.value = medicine ? { ...medicine, times: [...medicine.times] } : emptyMedicine()
+  const stock = medicine && stockOf(medicine.id)
+  pillsDraft.value = stock ? { left: stock.left, perDose: stock.perDose } : { left: '', perDose: '' }
+  openedPills = pillsDraft.value.left
   editError.value = ''
   editor.value?.showModal()
   nameInput.value?.focus()
@@ -131,9 +168,27 @@ function removeTime(index: number) {
   draft.value.times.splice(index, 1)
 }
 
+function saveStock(id: string, before: string[] | undefined, times: string[]) {
+  const { left, perDose } = pillsDraft.value
+  if (left === '' || perDose === '') {
+    delete data.stock[id]
+    return
+  }
+  const stock = stockOf(id)
+  // A changed number is a fresh count. Otherwise keep the record of doses already subtracted.
+  data.stock[id] = !stock || left !== openedPills
+    ? newStock(left, perDose, today.value, id, data.checks)
+    : moveDoseTimes({ ...stock, perDose }, before ?? times, times)
+}
+
 function saveMedicine() {
   if (!draft.value.id && data.medicines.length >= MAX_MEDICINES) {
     editError.value = 'এই তালিকায় সর্বোচ্চ ১০০টি ওষুধ রাখা যায়।'
+    return
+  }
+  const { left, perDose } = pillsDraft.value
+  if ((left !== '' || perDose !== '') && (!isPillAmount(left) || left > MAX_PILLS || !isPillAmount(perDose) || !perDose || perDose > MAX_PILLS)) {
+    editError.value = 'বাকি ওষুধের হিসাব রাখতে দুটি সংখ্যাই লিখুন। হিসাব না চাইলে দুটি ঘরই খালি রাখুন।'
     return
   }
   try {
@@ -142,6 +197,7 @@ function saveMedicine() {
       medicines: [{ ...draft.value, id: draft.value.id || crypto.randomUUID() }],
     }))
     const index = data.medicines.findIndex(item => item.id === medicine.id)
+    saveStock(medicine.id, data.medicines[index]?.times, medicine.times)
     if (index === -1) data.medicines.push(medicine)
     else data.medicines[index] = medicine
     persist()
@@ -165,6 +221,7 @@ function removeMedicine() {
     if (key.split('/')[1] === id) delete data.checks[key]
   }
   delete data.refills[id]
+  delete data.stock[id]
   persist()
   removal.value?.close()
   notice.value = 'ওষুধ ও তার নেওয়ার ইতিহাস মুছে ফেলা হয়েছে।'
@@ -175,6 +232,31 @@ function recordRefill(medicine: Medicine) {
   medicine.refill = ''
   persist()
   notice.value = 'রিফিলের তারিখ রাখা হয়েছে। পরের তারিখ ওষুধের তালিকা থেকে দিতে পারেন।'
+}
+
+function openRefill(medicine: Medicine) {
+  if (!stockOf(medicine.id)) {
+    recordRefill(medicine)
+    return
+  }
+  refillTarget.value = medicine
+  refillAmount.value = ''
+  refillError.value = ''
+  refillDialog.value?.showModal()
+}
+
+function saveRefill() {
+  const medicine = data.medicines.find(item => item.id === refillTarget.value?.id)
+  const stock = medicine && stockOf(medicine.id)
+  const amount = refillAmount.value
+  if (!medicine || !stock || !isPillAmount(amount) || !amount || amount > MAX_PILLS) {
+    refillError.value = 'কতটি ওষুধ যোগ হলো তা লিখুন।'
+    return
+  }
+  data.stock[medicine.id] = addPills(stock, amount)
+  recordRefill(medicine)
+  refillDialog.value?.close()
+  notice.value = 'রিফিল যোগ হয়েছে। হাতে থাকা ওষুধ গুনে সংখ্যাটি মিলিয়ে নিন।'
 }
 
 function recordedRefill(history: Record<string, string>, id: string) {
@@ -231,13 +313,15 @@ async function pickBackup(event: Event) {
 function restoreBackup() {
   const backup = backupPreview.value
   if (!backup) return
+  // An older backup has no pill counts, so none may be left over from this device.
+  const restored = { ...backup, stock: backup.stock ?? {} }
   try {
-    localStorage.setItem(storageKey, JSON.stringify({ ...backup, notifications: data.notifications }))
+    localStorage.setItem(storageKey, JSON.stringify({ ...restored, notifications: data.notifications }))
   } catch {
     backupMessage.value = 'এই ডিভাইসে ব্যাকআপ সংরক্ষণ করা যায়নি। বর্তমান তথ্য আগের মতো আছে।'
     return
   }
-  Object.assign(data, backup)
+  Object.assign(data, restored)
   storageError.value = ''
   backupPreview.value = null
   backupMessage.value = 'ব্যাকআপ থেকে সময়সূচি ও ইতিহাস ফিরিয়ে আনা হয়েছে।'
@@ -408,6 +492,7 @@ onUnmounted(() => {
                 <strong>{{ slot.medicine.name }}</strong>
                 <p v-if="slot.medicine.instructions">{{ slot.medicine.instructions }}</p>
                 <span v-if="isDue(slot)" class="slot-status">সময় হয়েছে</span>
+                <p v-if="stockOf(slot.medicine.id)" class="stock" :class="{ 'stock-low': isLow(slot.medicine) }">{{ stockText(slot.medicine) }}</p>
               </div>
               <button v-if="pickedDay <= today" class="button check-button" type="button"
                 :aria-pressed="isChecked(slot)"
@@ -436,10 +521,20 @@ onUnmounted(() => {
                 <p :class="{ 'refill-due': medicine.refill <= today }">
                   {{ medicine.refill <= today ? 'রিফিলের তারিখ হয়েছে · ' : '' }}{{ briefDate.format(civilDate(medicine.refill)) }}
                 </p>
-                <button type="button" class="button outline" @click="recordRefill(medicine)"><Check aria-hidden="true" :size="18" /> রিফিল করেছি</button>
+                <button type="button" class="button outline" @click="openRefill(medicine)"><Check aria-hidden="true" :size="18" /> রিফিল করেছি</button>
               </li>
             </ul>
             <p v-else>ওষুধ যোগ বা সম্পাদনার সময় পরের রিফিলের তারিখ দিতে পারেন।</p>
+            <template v-if="lowMedicines.length">
+              <h3 class="low-heading">ওষুধ কমে এসেছে</h3>
+              <ul class="refills">
+                <li v-for="medicine in lowMedicines" :key="medicine.id">
+                  <strong>{{ medicine.name }}</strong>
+                  <p class="refill-due">{{ stockText(medicine) }}</p>
+                  <button type="button" class="button outline" :aria-label="`${medicine.name} · রিফিল যোগ করুন`" @click="openRefill(medicine)"><PackagePlus aria-hidden="true" :size="18" /> রিফিল যোগ করুন</button>
+                </li>
+              </ul>
+            </template>
           </section>
           <section class="panel side-panel note-panel" aria-labelledby="reminder-heading">
             <div class="side-icon reminder-icon"><Bell aria-hidden="true" /></div>
@@ -464,9 +559,11 @@ onUnmounted(() => {
             <p>প্রতিদিন {{ medicine.times.map(formatTime).join(' · ') }}</p>
             <p>শুরু {{ briefDate.format(civilDate(medicine.start)) }}<template v-if="medicine.end"> · শেষ {{ briefDate.format(civilDate(medicine.end)) }}</template></p>
             <p v-if="medicine.refill">পরের রিফিল {{ briefDate.format(civilDate(medicine.refill)) }}</p>
+            <p v-if="stockOf(medicine.id)" :class="{ 'stock-low': isLow(medicine) }">{{ isLow(medicine) ? 'কমে এসেছে · ' : '' }}{{ stockText(medicine) }}</p>
             <p v-if="recordedRefill(data.refills, medicine.id)">শেষ রিফিল {{ recordedRefill(data.refills, medicine.id) }}</p>
           </div>
           <div class="medicine-actions">
+            <button v-if="stockOf(medicine.id)" class="button outline" type="button" @click="openRefill(medicine)"><PackagePlus :size="18" aria-hidden="true" /> রিফিল যোগ করুন</button>
             <button class="button outline" type="button" @click="openEditor(medicine)"><Pencil :size="18" aria-hidden="true" /> সম্পাদনা</button>
             <button class="button danger-outline" type="button" @click="confirmRemoval(medicine)"><Trash2 :size="18" aria-hidden="true" /> মুছুন</button>
           </div>
@@ -504,7 +601,7 @@ onUnmounted(() => {
 
         <section class="panel settings-panel schedule-sharing">
           <h2><FileJson aria-hidden="true" /> পরিবারের সাথে সময়সূচি শেয়ার</h2>
-          <p>JSON ফাইলে ওষুধের নাম, লেখা নির্দেশনা, সময় এবং রিফিলের পরের তারিখ থাকে। ফাইলটি শুধু বিশ্বস্ত ব্যক্তিকে দিন। নেওয়ার টিক ও শেষ রিফিলের ইতিহাস এই ডিভাইসে থাকে।</p>
+          <p>JSON ফাইলে ওষুধের নাম, লেখা নির্দেশনা, সময় এবং রিফিলের পরের তারিখ থাকে। ফাইলটি শুধু বিশ্বস্ত ব্যক্তিকে দিন। নেওয়ার টিক, বাকি ওষুধের সংখ্যা ও শেষ রিফিলের ইতিহাস এই ডিভাইসে থাকে।</p>
           <p class="boundary">অন্য ডিভাইসে ফাইল খুলে সময়সূচি যোগ করতে হবে। দুই ডিভাইসে পরের পরিবর্তনগুলো আলাদা থাকবে।</p>
           <div class="button-row">
             <button class="button outline" type="button" :disabled="!data.medicines.length" @click="exportSchedule"><Download aria-hidden="true" :size="20" /> সময়সূচি রপ্তানি</button>
@@ -535,7 +632,7 @@ onUnmounted(() => {
 
         <section class="panel settings-panel">
           <h2><FileJson aria-hidden="true" /> ব্যক্তিগত ব্যাকআপ</h2>
-          <p>ওষুধের সময়সূচি, নেওয়ার টিক এবং শেষ রিফিলের তারিখ একটি ফাইলে রাখুন। ফাইলটি নিরাপদ জায়গায় রাখুন।</p>
+          <p>ওষুধের সময়সূচি, নেওয়ার টিক, বাকি ওষুধের সংখ্যা এবং শেষ রিফিলের তারিখ একটি ফাইলে রাখুন। ফাইলটি নিরাপদ জায়গায় রাখুন।</p>
           <div class="button-row">
             <button class="button outline" type="button" @click="downloadBackup"><Download aria-hidden="true" :size="20" /> ব্যাকআপ ডাউনলোড</button>
             <button class="button outline" type="button" @click="backupInput?.click()"><FileUp aria-hidden="true" :size="20" /> ব্যাকআপ বেছে নিন</button>
@@ -544,7 +641,7 @@ onUnmounted(() => {
           <p v-if="backupMessage" role="status">{{ backupMessage }}</p>
           <div v-if="backupPreview" class="import-preview">
             <h3>ব্যাকআপে যা আছে</h3>
-            <p>{{ digits.format(backupPreview.medicines.length) }}টি ওষুধ · {{ digits.format(Object.keys(backupPreview.checks).length) }}টি নেওয়ার টিক · {{ digits.format(Object.keys(backupPreview.refills).length) }}টি শেষ রিফিলের তারিখ</p>
+            <p>{{ digits.format(backupPreview.medicines.length) }}টি ওষুধ · {{ digits.format(Object.keys(backupPreview.checks).length) }}টি নেওয়ার টিক · {{ digits.format(Object.keys(backupPreview.refills).length) }}টি শেষ রিফিলের তারিখ<template v-if="backupPreview.stock"> · {{ digits.format(Object.keys(backupPreview.stock).length) }}টি ওষুধের বাকি সংখ্যা</template></p>
             <ul v-if="backupPreview.medicines.length">
               <li v-for="medicine in backupPreview.medicines" :key="medicine.id">
                 {{ medicine.name }} · {{ medicine.times.map(formatTime).join(' · ') }}
@@ -584,10 +681,35 @@ onUnmounted(() => {
         <label class="field">শেষের তারিখ (ঐচ্ছিক) <input v-model="draft.end" type="date" :min="draft.start" /></label>
       </div>
       <label class="field">পরের রিফিলের তারিখ (ঐচ্ছিক) <input v-model="draft.refill" type="date" /></label>
+      <fieldset>
+        <legend>বাকি ওষুধের হিসাব (ঐচ্ছিক)</legend>
+        <p id="pills-hint" class="hint">এখন হাতে থাকা ওষুধ গুনে লিখুন। এরপর টিক দিলে সংখ্যা কমবে। গোনার আগে দেওয়া টিক ও আগের দিনের টিকে সংখ্যা বদলাবে না। এটি শুধু টিকের ভিত্তিতে একটি আনুমানিক হিসাব। খালি রাখলে কোনো হিসাব হবে না।</p>
+        <div class="dates">
+          <label class="field">এখন কতটি আছে <input v-model.number="pillsDraft.left" type="number" inputmode="decimal" min="0" :max="MAX_PILLS" step="0.25" aria-describedby="pills-hint" /></label>
+          <label class="field">প্রতিবারে কতটি লেখা আছে <input v-model.number="pillsDraft.perDose" type="number" inputmode="decimal" min="0.25" :max="MAX_PILLS" step="0.25" aria-describedby="pills-hint" /></label>
+        </div>
+      </fieldset>
       <p v-if="editError" class="alert" role="alert">{{ editError }}</p>
       <div class="button-row">
         <button type="submit" class="button primary">সংরক্ষণ করুন</button>
         <button type="button" class="button outline" @click="editor?.close()">বাতিল</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog ref="refillDialog" aria-labelledby="add-refill-heading">
+    <form @submit.prevent="saveRefill">
+      <div class="dialog-top">
+        <h2 id="add-refill-heading">রিফিল যোগ করুন</h2>
+        <button type="button" class="icon quiet" aria-label="বন্ধ করুন" @click="refillDialog?.close()"><X /></button>
+      </div>
+      <p v-if="refillTarget" class="hint">{{ refillTarget.name }} · {{ stockText(refillTarget) }}</p>
+      <label class="field">কতটি নতুন ওষুধ যোগ হলো <input v-model.number="refillAmount" type="number" inputmode="decimal" min="0.25" :max="MAX_PILLS" step="0.25" required /></label>
+      <p class="hint">আগের সংখ্যার সাথে যোগ হবে এবং আজকের তারিখ শেষ রিফিল হিসেবে থাকবে।</p>
+      <p v-if="refillError" class="alert" role="alert">{{ refillError }}</p>
+      <div class="button-row">
+        <button type="submit" class="button primary">যোগ করুন</button>
+        <button type="button" class="button outline" @click="refillDialog?.close()">বাতিল</button>
       </div>
     </form>
   </dialog>

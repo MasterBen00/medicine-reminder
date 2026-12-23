@@ -103,15 +103,100 @@ function readMedicines(value: unknown): Medicine[] {
   })
 }
 
+// Optional pill count, kept apart from the medicine so shared schedules never include it.
+export interface Stock {
+  left: number
+  perDose: number
+  // The day the user counted. Doses from earlier days had already left the box.
+  since: string
+  // Doses already checked when the user counted. Rechecking one must not subtract it.
+  counted: string[]
+  // What each checked dose really subtracted, so unchecking gives back exactly that.
+  taken: Record<string, number>
+}
+
+export const LOW_STOCK_DAYS = 5
+export const MAX_PILLS = 10_000
+
+// Quarter pills are exact in binary, so repeated sums cannot drift.
+export function isPillAmount(value: unknown): value is number {
+  return typeof value === 'number' && value >= 0 && Number.isSafeInteger(value * 4)
+}
+
+export function newStock(left: number, perDose: number, today: string, id: string, checks: Record<string, true>): Stock {
+  const counted = Object.keys(checks).filter(key => checks[key] && key >= today && key.split('/')[1] === id)
+  return { left, perDose, since: today, counted, taken: {} }
+}
+
+export function takeDose(stock: Stock, key: string): Stock {
+  if (Object.hasOwn(stock.taken, key) || stock.counted.includes(key) || key.split('/')[0] < stock.since) return stock
+  const amount = Math.min(stock.left, stock.perDose)
+  return { ...stock, left: stock.left - amount, taken: { ...stock.taken, [key]: amount } }
+}
+
+export function undoDose(stock: Stock, key: string): Stock {
+  if (!Object.hasOwn(stock.taken, key)) return stock
+  const { [key]: amount, ...taken } = stock.taken
+  return { ...stock, left: stock.left + amount, taken }
+}
+
+export function addPills(stock: Stock, amount: number): Stock {
+  return { ...stock, left: stock.left + amount }
+}
+
+// A rescheduled dose shows as unchecked at its new time. Carry over what it already
+// subtracted so checking it again does not count the same dose twice.
+export function moveDoseTimes(stock: Stock, before: string[], after: string[]): Stock {
+  const removed = before.filter(time => !after.includes(time)).sort()
+  const added = after.filter(time => !before.includes(time)).sort()
+  const renamed = new Map(removed.slice(0, added.length).map((time, index) => [time, added[index]]))
+  if (!renamed.size) return stock
+  const move = (key: string) => {
+    const [day, id, time] = key.split('/')
+    const moved = renamed.has(time) ? `${day}/${id}/${renamed.get(time)}` : key
+    return Object.hasOwn(stock.taken, moved) || stock.counted.includes(moved) ? key : moved
+  }
+  const taken = Object.fromEntries(Object.entries(stock.taken).map(([key, amount]) => [move(key), amount]))
+  return { ...stock, counted: stock.counted.map(move), taken }
+}
+
+export function daysLeft(medicine: Medicine, stock: Stock): number {
+  return Math.floor(stock.left / (stock.perDose * medicine.times.length))
+}
+
+export function isLowStock(medicine: Medicine, stock: Stock, checks: Record<string, true>, today: string): boolean {
+  if (medicine.end && medicine.end < today) return false
+  if (daysLeft(medicine, stock) > LOW_STOCK_DAYS) return false
+  if (!medicine.end) return true
+  const first = medicine.start > today ? medicine.start : today
+  const checkedToday = slotsFor([medicine], today).filter(slot => checks[checkKey(slot, today)]).length
+  const dosesToGo = occurrenceCount(first, medicine.end) * medicine.times.length - checkedToday
+  return stock.left < dosesToGo * stock.perDose
+}
+
+function readStock(value: unknown, id: string): Stock {
+  if (!isRecord(value) || !isPillAmount(value.left) || !isPillAmount(value.perDose) || value.perDose === 0 ||
+      !isDate(value.since) || !Array.isArray(value.counted) || !isRecord(value.taken)) throw new Error('Invalid pill count')
+  const ids = new Set([id])
+  if (!value.counted.every(key => typeof key === 'string' && validCheck(key, ids))) throw new Error('Invalid pill count')
+  const taken: Record<string, number> = {}
+  for (const [key, amount] of Object.entries(value.taken)) {
+    if (!validCheck(key, ids) || !isPillAmount(amount)) throw new Error('Invalid pill count')
+    taken[key] = amount
+  }
+  return { left: value.left, perDose: value.perDose, since: value.since, counted: [...value.counted], taken }
+}
+
 export interface SavedState {
   medicines: Medicine[]
   checks: Record<string, true>
   refills: Record<string, string>
+  stock: Record<string, Stock>
   notifications: boolean
   dropped: number
 }
 
-export type LocalBackup = Pick<SavedState, 'medicines' | 'checks' | 'refills'>
+export type LocalBackup = Pick<SavedState, 'medicines' | 'checks' | 'refills'> & Partial<Pick<SavedState, 'stock'>>
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -122,14 +207,16 @@ function validCheck(key: string, ids: Set<string>) {
   return parts.length === 3 && isDate(parts[0]) && ids.has(parts[1]) && validTime.test(parts[2])
 }
 
-export function exportBackup({ medicines, checks, refills }: LocalBackup): string {
+export function exportBackup({ medicines, checks, refills, stock = {} }: LocalBackup): string {
   const ids = new Set(medicines.map(medicine => medicine.id))
+  const counted = Object.entries(stock).filter(([id]) => ids.has(id))
   return JSON.stringify({
     format: backupFormat,
     version: 1,
     medicines,
     checks: Object.fromEntries(Object.entries(checks).filter(([key, value]) => value === true && validCheck(key, ids))),
     refills: Object.fromEntries(Object.entries(refills).filter(([id, date]) => ids.has(id) && isDate(date))),
+    ...(counted.length ? { stock: Object.fromEntries(counted) } : {}),
   }, null, 2)
 }
 
@@ -151,7 +238,14 @@ export function parseBackup(raw: string): LocalBackup {
     if (!ids.has(id) || !isDate(date)) throw new Error('Invalid refill history')
     refills[id] = date
   }
-  return { medicines, checks, refills: { ...refills } }
+  // Backups made before pill counts existed have no stock.
+  if (file.stock === undefined) return { medicines, checks, refills: { ...refills } }
+  if (!isRecord(file.stock)) throw new Error('Invalid pill count')
+  const stock = Object.fromEntries(Object.entries(file.stock).map(([id, value]) => {
+    if (!ids.has(id)) throw new Error('Invalid pill count')
+    return [id, readStock(value, id)]
+  }))
+  return { medicines, checks, refills: { ...refills }, stock }
 }
 
 // Restores saved state item by item so one damaged entry cannot erase the whole schedule.
@@ -172,8 +266,12 @@ export function parseSaved(raw: string): SavedState {
   }
   const refills = Object.fromEntries(Object.entries(isRecord(saved.refills) ? saved.refills : {})
     .filter((entry): entry is [string, string] => isDate(entry[1])))
+  const stock = Object.fromEntries(medicines.flatMap(({ id }) => {
+    if (!isRecord(saved.stock) || !Object.hasOwn(saved.stock, id)) return []
+    try { return [[id, readStock(saved.stock[id], id)]] } catch { return [] }
+  }))
   const total = Array.isArray(saved.medicines) ? saved.medicines.length : saved.medicines === undefined ? 0 : 1
-  return { medicines, checks, refills, notifications: saved.notifications === true, dropped: total - medicines.length }
+  return { medicines, checks, refills, stock, notifications: saved.notifications === true, dropped: total - medicines.length }
 }
 
 function escapeText(value: string): string {

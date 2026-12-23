@@ -106,3 +106,77 @@ test('saved state keeps valid medicines when one entry is damaged and drops malf
   assert.throws(() => parseSaved('null'))
   assert.throws(() => parseSaved('{oops'))
 })
+
+const daily = { ...item, start: '2026-11-01', end: '' }
+const dose = (day, time = '08:00') => `${day}/fixture/${time}`
+
+test('a pill count subtracts once per checked dose and restores exactly once', () => {
+  const counted = model.newStock(10, 1.5, '2026-11-23', 'fixture', {})
+  const taken = model.takeDose(counted, dose('2026-11-23'))
+  assert.equal(taken.left, 8.5)
+  assert.equal(model.takeDose(taken, dose('2026-11-23')), taken)
+  const nextDay = model.takeDose(taken, dose('2026-11-24'))
+  assert.equal(nextDay.left, 7)
+  const undone = model.undoDose(nextDay, dose('2026-11-23'))
+  assert.equal(undone.left, 8.5)
+  assert.equal(model.undoDose(undone, dose('2026-11-23')), undone)
+  assert.deepEqual(model.undoDose(taken, dose('2026-11-23')), counted)
+})
+
+test('doses from before the count neither subtract nor restore', () => {
+  const counted = model.newStock(10, 1, '2026-11-23', 'fixture', {})
+  assert.equal(model.takeDose(counted, dose('2026-11-22')), counted)
+  assert.equal(model.undoDose(counted, dose('2026-11-23')), counted)
+  const checked = { [dose('2026-11-23')]: true, [dose('2026-11-22')]: true, '2026-11-23/other/08:00': true }
+  const recounted = model.newStock(10, 1, '2026-11-23', 'fixture', checked)
+  assert.deepEqual(recounted.counted, [dose('2026-11-23')])
+  assert.equal(model.takeDose(model.undoDose(recounted, dose('2026-11-23')), dose('2026-11-23')).left, 10)
+  const moved = model.moveDoseTimes(recounted, ['08:00', '20:00'], ['09:00', '20:00'])
+  assert.equal(model.takeDose(moved, dose('2026-11-23', '09:00')).left, 10)
+})
+
+test('a count stops at zero and restores only what was subtracted, even after changes', () => {
+  const low = model.takeDose(model.newStock(1, 2, '2026-11-23', 'fixture', {}), dose('2026-11-23'))
+  assert.equal(low.left, 0)
+  const empty = model.takeDose(low, dose('2026-11-23', '20:00'))
+  assert.equal(empty.left, 0)
+  const refilled = { ...model.addPills(empty, 30), perDose: 3 }
+  assert.equal(model.undoDose(refilled, dose('2026-11-23', '20:00')).left, 30)
+  assert.equal(model.undoDose(refilled, dose('2026-11-23')).left, 31)
+})
+
+test('moving a checked dose to another time does not subtract it twice', () => {
+  const taken = model.takeDose(model.newStock(10, 1, '2026-11-23', 'fixture', {}), dose('2026-11-23'))
+  const moved = model.moveDoseTimes(taken, ['08:00', '20:00'], ['09:00', '20:00'])
+  assert.equal(model.takeDose(moved, dose('2026-11-23', '09:00')).left, 9)
+  assert.equal(model.takeDose(moved, dose('2026-11-23', '20:00')).left, 8)
+  assert.deepEqual(model.moveDoseTimes(moved, ['09:00', '20:00'], ['08:00', '20:00']), taken)
+  assert.equal(model.moveDoseTimes(taken, ['08:00', '20:00'], ['20:00']), taken)
+})
+
+test('low stock is estimated from the schedule and ignores courses the count already covers', () => {
+  const stock = left => model.newStock(left, 1, '2026-11-23', 'fixture', {})
+  assert.equal(model.daysLeft(daily, stock(11)), 5)
+  assert.equal(model.isLowStock(daily, stock(12), {}, '2026-11-23'), false)
+  assert.equal(model.isLowStock(daily, stock(11), {}, '2026-11-23'), true)
+  assert.equal(model.isLowStock(item, stock(6), {}, '2026-11-23'), false)
+  assert.equal(model.isLowStock(item, stock(5), {}, '2026-11-23'), true)
+  assert.equal(model.isLowStock(item, stock(5), { [dose('2026-11-23')]: true }, '2026-11-23'), false)
+  assert.equal(model.isLowStock(item, stock(0), {}, '2026-11-26'), false)
+})
+
+test('pill counts survive saves and backups, stay out of schedules, and old data loads without them', () => {
+  const stock = { fixture: model.takeDose(model.newStock(10, 0.5, '2026-11-23', 'fixture', {}), dose('2026-11-23')) }
+  const data = { medicines: [item], checks: { [dose('2026-11-23')]: true }, refills: {}, stock }
+  assert.deepEqual(parseSaved(JSON.stringify(data)).stock, stock)
+  assert.deepEqual(model.parseBackup(model.exportBackup(data)), data)
+  assert.deepEqual(parseSaved(JSON.stringify({ medicines: [item] })).stock, {})
+  assert.equal('stock' in model.parseBackup(model.exportBackup({ ...data, stock: {} })), false)
+  assert.deepEqual(parseSchedule(JSON.stringify({ version: 1, medicines: [{ ...item, stock }] })), [item])
+  for (const broken of [{ left: -1 }, { left: 0.1 }, { perDose: 0 }, { since: 'x' }, { taken: { [dose('2026-11-23', '99:00')]: 1 } }]) {
+    const damaged = { ...data, stock: { fixture: { ...stock.fixture, ...broken } } }
+    assert.throws(() => model.parseBackup(JSON.stringify({ format: 'oshudh-sathi-backup', version: 1, ...damaged })))
+    const saved = parseSaved(JSON.stringify(damaged))
+    assert.deepEqual([saved.stock, saved.medicines.length, saved.dropped], [{}, 1, 0])
+  }
+})
