@@ -25,3 +25,7 @@ npm run preview
 ```
 
 For a local Cloudflare check, run `npx wrangler dev` after building. For a production release, sign in with `npx wrangler login`, choose an available Worker name in `wrangler.jsonc`, then run `npm run deploy`. Wrangler serves only the built `dist` assets. Use the assigned HTTPS URL for browser notification permissions. [Cloudflare Workers Static Assets](https://developers.cloudflare.com/workers/static-assets/).
+
+## Licence
+
+The code is open source under the [MIT licence](LICENSE).
